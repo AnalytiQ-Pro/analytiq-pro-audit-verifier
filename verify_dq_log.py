@@ -30,19 +30,36 @@ What is checked
 Scope: tamper-EVIDENT, not tamper-proof. Anyone can recompute a whole chain;
 anchoring the head hash outside the file is what makes that detectable.
 
+This script verifies the integrity of the decision record only. It reads the
+24 entry fields, the run identifiers (run_id, source_sha256,
+source_file_sha256) and the integrity block. Any other run metadata in the
+JSON export is not hashed and is ignored. It never re-runs the T01-T91 rules
+and never judges whether a decision was the right business call. Offline
+validation of a signed data_contract.v1 (Verifier level V-1, FR-DC-26) is a
+separate function and is not performed here.
+
+    python3 verify_dq_log.py --self-test     # built-in tests, no file needed
+
 Exit codes: 0 verified · 1 integrity failure · 2 usage or format error.
+
+Author: Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro
+        (15 years of professional experience) · https://analytiq-pro.com
 """
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
 import json
 import sys
 
-VERSION = "1.0.0"
+__author__ = "Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro"
+__experience__ = "15 years"
+__version__ = VERSION = "1.1.0"
 SUPPORTED_SCHEMAS = ("analytiq-pro/dq_decision_log@1.1",)
 
 # Field order is part of the hash definition (sandbox-engine.js, LOG_FIELDS).
+# 24 canonical entry fields; 22 are hashed (all but entry_hash and superseded).
 LOG_FIELDS = [
     "log_seq", "run_id", "event_ts_utc", "source", "rule_id", "rule_label", "criticality", "finding_id",
     "row_num", "column", "initial_value", "proposed_value", "recommended_action", "canonical_action",
@@ -50,6 +67,8 @@ LOG_FIELDS = [
     "superseded", "engine_version", "catalog_version", "prev_hash", "entry_hash",
 ]
 HASHED_FIELDS = [f for f in LOG_FIELDS if f not in ("entry_hash", "superseded")]
+assert len(LOG_FIELDS) == 24 and len(set(LOG_FIELDS)) == 24 and len(HASHED_FIELDS) == 22
+# The 8 canonical actions of the Human Gate (SRS v1.2).
 CANONICAL_ACTIONS = {"KEEP", "FLAG", "CORRECT", "NULLIFY", "EXCLUDE", "QUARANTINE", "REJECT", "ESCALATE"}
 FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
 
@@ -86,7 +105,7 @@ def unescape_formula(v):
     return v
 
 
-class Report:
+class Checks:
     def __init__(self, quiet=False):
         self.quiet, self.failures, self.warnings = quiet, [], []
 
@@ -108,7 +127,10 @@ class Report:
 
 def load(path):
     with open(path, "rb") as fh:
-        raw = fh.read()
+        return load_bytes(fh.read())
+
+
+def load_bytes(raw):
     text = raw.decode("utf-8-sig")
     stripped = text.lstrip()
     if stripped.startswith("{"):
@@ -132,10 +154,11 @@ def short(h):
     return (h[:16] + "…" + h[-8:]) if isinstance(h, str) and len(h) > 32 else str(h)
 
 
-def verify(args):
-    rep = Report(args.quiet)
+def verify(args, raw=None):
+    """raw: optional log bytes already in memory (used by --self-test)."""
+    rep = Checks(args.quiet)
     try:
-        kind, doc, entries = load(args.log)
+        kind, doc, entries = load(args.log) if raw is None else load_bytes(raw)
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         print(f"error: cannot read {args.log}: {exc}", file=sys.stderr)
         return 2
@@ -161,6 +184,10 @@ def verify(args):
 
     if not entries:
         rep.warn("Entries", "log is empty: nothing to chain")
+    else:
+        missing = [f for f in LOG_FIELDS if f not in entries[0]]
+        if missing:
+            rep.warn("Entry fields", "missing canonical field(s), hashed as empty: " + ", ".join(missing))
 
     # 1 — genesis
     if kind == "json":
@@ -284,17 +311,172 @@ def verify(args):
     return 0 if not rep.failures else 1
 
 
+# ---------------------------------------------------------------------------
+# Built-in tests (--self-test). In memory only: nothing is written to disk.
+# ---------------------------------------------------------------------------
+
+# Golden vectors produced by sandbox-engine.js v1.2.0 (JavaScript). Matching
+# them proves this Python implementation hashes exactly like the engine.
+_GOLDEN_PREV = ("GENESIS:RUN-20261210053000-E7138196:"
+                "e7138196f59e15c1cc5e1f77e8aad5ebf215d0065ebb00b4775ca1bbad897e11:"
+                "193423f1140178a27882a6ebb2af62a175e76af1580a79eb8ad48810bcc97044")
+_GOLDEN_BASE = {
+    "log_seq": 1, "run_id": "RUN-20261210053000-E7138196", "event_ts_utc": "2026-12-10T05:30:00.822Z",
+    "source": "gl_revenue_multicurrency_ifrs15.csv", "rule_id": "T04",
+    "rule_label": "Missing or Inconsistent Currency", "criticality": "Critical", "finding_id": "F0001",
+    "row_num": "7", "column": "currency", "initial_value": "EURO", "proposed_value": "EUR",
+    "recommended_action": "CORRECT", "canonical_action": "CORRECT", "previous_action": "",
+    "final_value": "EUR", "decision_mode": "bulk-recommended", "decided_by": "human:sandbox-visitor",
+    "human_validation_status": "HUMAN_BULK_APPROVED", "superseded": "false", "engine_version": "1.2.0",
+    "catalog_version": "1.0", "prev_hash": _GOLDEN_PREV,
+}
+_GOLDEN = [
+    (dict(_GOLDEN_BASE), "18b594b86d4ba0be4107e61a45b4339f4ec8d3790f4e09cf8da6af3babd2569d"),
+    (dict(_GOLDEN_BASE, row_num=7, proposed_value=None, initial_value="Société Générale — 1 234,50 €"),
+     "30afb026087cfa8d5d1040821e2507c1b674c3a4d29f5bacecd5028d4a39fa6e"),
+]
+
+
+def _chain(run_id, genesis, rows):
+    """Build hash-chained entries the way the engine does."""
+    entries, prev = [], genesis
+    for i, r in enumerate(rows, start=1):
+        e = {f: "" for f in LOG_FIELDS}
+        e.update(log_seq=i, run_id=run_id, event_ts_utc="2026-12-10T00:00:%02d.000Z" % i,
+                 source="demo.csv", criticality="Critical", engine_version="1.2.0",
+                 catalog_version="1.0", decided_by="human:test", superseded="false")
+        e.update(r)
+        e["prev_hash"] = prev
+        e["entry_hash"] = prev = entry_hash(e)
+        entries.append(e)
+    return entries
+
+
+def _sample_log():
+    run_id = "RUN-SELFTEST"
+    src = hashlib.sha256(b"parsed table").hexdigest()
+    fil = hashlib.sha256(b"file bytes").hexdigest()
+    genesis = "GENESIS:%s:%s:%s" % (run_id, src, fil)
+    ok = {"human_validation_status": "HUMAN_BULK_APPROVED", "decision_mode": "bulk-recommended"}
+    rows = [
+        dict(ok, rule_id="T04", finding_id="F0001", row_num="3", column="currency", initial_value="EURO",
+             proposed_value="EUR", recommended_action="CORRECT", canonical_action="CORRECT", final_value="EUR"),
+        dict(ok, rule_id="T57", finding_id="F0002", row_num="5", column="customer", initial_value="=SUM(A1)",
+             recommended_action="NULLIFY", canonical_action="NULLIFY"),
+        dict(ok, rule_id="T07", finding_id="F0003", row_num="8", column="total", initial_value="1 234,50 €",
+             recommended_action="ESCALATE", canonical_action="ESCALATE", final_value="1 234,50 €",
+             superseded="true"),
+        dict(rule_id="T07", finding_id="F0003", row_num="8", column="total", initial_value="1 234,50 €",
+             recommended_action="ESCALATE", canonical_action="QUARANTINE", previous_action="ESCALATE",
+             decision_mode="manual", human_validation_status="HUMAN_VALIDATED"),
+    ]
+    entries = _chain(run_id, genesis, rows)
+    return {
+        "schema": SUPPORTED_SCHEMAS[0],
+        "run": {"run_id": run_id, "source_sha256": src, "source_file_sha256": fil},
+        "integrity": {"hashed_fields": list(HASHED_FIELDS), "genesis": genesis,
+                      "head_hash": entries[-1]["entry_hash"], "exported_files_sha256": {}},
+        "entries": entries,
+    }
+
+
+def _csv_view(doc):
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(LOG_FIELDS)
+    for e in doc["entries"]:
+        vals = [js_str(e.get(f)) for f in LOG_FIELDS]
+        w.writerow(["'" + v if v[:1] in FORMULA_LEAD else v for v in vals])
+    return buf.getvalue().encode("utf-8")
+
+
+def _run(doc_or_bytes, expect_head=None):
+    raw = doc_or_bytes if isinstance(doc_or_bytes, bytes) else \
+        json.dumps(doc_or_bytes, ensure_ascii=False).encode("utf-8")
+    ns = argparse.Namespace(log="<self-test>", source=None, qualified=None, file=None,
+                            expect_head=expect_head, quiet=True)
+    sink = io.StringIO()
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        return verify(ns, raw=raw)
+
+
+def self_test():
+    import copy
+    results = []
+
+    def check(name, got, want):
+        results.append(got == want)
+        print(f"  [{'PASS' if got == want else 'FAIL':^4}] {name}" + ("" if got == want else f"  (got {got!r}, want {want!r})"))
+
+    print(f"verify_dq_log.py {VERSION} · self-test")
+    check("24 canonical fields, 22 hashed, 8 canonical actions",
+          (len(LOG_FIELDS), len(HASHED_FIELDS), len(CANONICAL_ACTIONS)), (24, 22, 8))
+    for n, (entry, want) in enumerate(_GOLDEN, start=1):
+        check(f"Golden vector #{n} matches sandbox-engine.js", entry_hash(entry), want)
+
+    base = _sample_log()
+    head = base["integrity"]["head_hash"]
+    check("Clean JSON log verifies (exit 0)", _run(base), 0)
+    check("Clean JSON log with anchored head (exit 0)", _run(base, head), 0)
+    check("CSV view with formula escaping restored (exit 0)", _run(_csv_view(base)), 0)
+
+    def tampered(mutate):
+        d = copy.deepcopy(base)
+        mutate(d)
+        return d
+
+    check("One value edited (exit 1)", _run(tampered(lambda d: d["entries"][0].update(final_value="USD"))), 1)
+    check("Entry removed (exit 1)", _run(tampered(lambda d: d["entries"].pop(1))), 1)
+    check("Entries swapped (exit 1)",
+          _run(tampered(lambda d: d["entries"].__setitem__(slice(0, 2), d["entries"][1::-1]))), 1)
+    check("integrity.head_hash altered (exit 1)",
+          _run(tampered(lambda d: d["integrity"].update(head_hash="0" * 64))), 1)
+    check("Hashed field list altered (exit 1)",
+          _run(tampered(lambda d: d["integrity"]["hashed_fields"].pop())), 1)
+    check("Genesis metadata altered (exit 1)",
+          _run(tampered(lambda d: d["run"].update(source_sha256="f" * 64))), 1)
+
+    def rechain(d, i, **changes):
+        d["entries"][i].update(changes)
+        prev = d["integrity"]["genesis"]
+        for e in d["entries"]:
+            e["prev_hash"] = prev
+            e["entry_hash"] = prev = entry_hash(e)
+        d["integrity"]["head_hash"] = prev
+
+    check("Non-canonical action, fully re-chained (exit 1)",
+          _run(tampered(lambda d: rechain(d, 0, canonical_action="AUTO_FIX"))), 1)
+    check("Pending entry carrying an action (exit 1)",
+          _run(tampered(lambda d: rechain(d, 0, human_validation_status="PENDING_HUMAN_REVIEW"))), 1)
+    forged = tampered(lambda d: rechain(d, 0, final_value="USD"))
+    check("Forged re-chain without anchor passes (tamper-evident scope, exit 0)", _run(forged), 0)
+    check("Forged re-chain caught by --expect-head (exit 1)", _run(forged, head), 1)
+    csv_bad = _csv_view(base).replace(b"EURO", b"EUR0", 1)
+    check("CSV view edited (exit 1)", _run(csv_bad), 1)
+    check("Unreadable input (exit 2)", _run(b"not a decision log"), 2)
+
+    failed = results.count(False)
+    print(f"\nSelf-test: {len(results) - failed}/{len(results)} passed")
+    return 0 if not failed else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="verify_dq_log.py",
         description="Offline verifier for AnalytiQ Pro dq_decision_log exports (SHA-256 hash chain).",
+        epilog="Exit codes: 0 verified, 1 integrity failure, 2 usage or format error.",
     )
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--self-test" in argv:
+        return self_test()
     ap.add_argument("log", help="dq_decision_log.json (canonical) or dq_decision_log.csv")
     ap.add_argument("--source", metavar="FILE", help="original source file; its bytes must match source_file_sha256")
     ap.add_argument("--qualified", metavar="FILE", help="qualified_dataset.csv; checked against the recorded export hash")
     ap.add_argument("--file", metavar="NAME=PATH", action="append", help="any other exported file recorded in the JSON log")
     ap.add_argument("--expect-head", metavar="SHA256", help="head hash anchored outside the file (e-mail, RFC 3161, WORM)")
     ap.add_argument("-q", "--quiet", action="store_true", help="print one verdict line only")
+    ap.add_argument("--self-test", action="store_true", help="run the built-in tests in memory and exit")
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return verify(ap.parse_args(argv))
 
