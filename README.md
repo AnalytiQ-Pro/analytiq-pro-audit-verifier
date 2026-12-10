@@ -1,9 +1,9 @@
-# AnalytiQ Pro — Clarity From Chaos
+# AnalytiQ Pro
 
 **Deterministic Data Qualification & Cleaning Engine for Finance & Data Teams.**
 Every anomaly detected by a codified rule. Every correction decided by a human. Every decision written to a SHA-256 hash-chained log that anyone can verify offline.
 
-[Website](https://analytiq-pro.com) · [Interactive sandbox](https://analytiq-pro.com/sandbox.html) · [AnalytiQ Academy](https://analytiqacademy.com) · [QA governance audit AQ-QA-2026-11](https://analytiqacademy.com/governance-audit)
+[Website](https://analytiq-pro.com) · [Interactive sandbox](https://analytiq-pro.com/sandbox.html) · [AnalytiQ Academy](https://analytiqacademy.com)
 
 > **🇫🇷 Présentation**
 >
@@ -21,7 +21,7 @@ Every anomaly detected by a codified rule. Every correction decided by a human. 
 
 ## Contents
 
-1. [Zero Black Box architecture](#1-zero-black-box-architecture)
+1. [Zero Black Box design](#1-zero-black-box-design)
 2. [The 91 deterministic rules (T01–T91)](#2-the-91-deterministic-rules-t01t91)
 3. [The `dq_decision_log` protocol](#3-the-dq_decision_log-protocol)
 4. [`verify_dq_log.py` — guide for auditors and statutory auditors](#4-verify_dq_logpy--guide-for-auditors-and-statutory-auditors)
@@ -30,37 +30,38 @@ Every anomaly detected by a codified rule. Every correction decided by a human. 
 
 ---
 
-## 1. Zero Black Box architecture
+## 1. Zero Black Box design
 
 Three layers, one rule: **nothing changes without a trace.** Each layer has a contract — and a list of things it is never allowed to do.
 
 | Layer | Role | Always | Never |
 |---|---|---|---|
 | **1 · Deterministic** | 91 versioned rules in SQL (DuckDB 1.x) and Python 3.13 / pandas, executed on 100 % of rows | Same input → same findings and same proposed values. Rule ID and mental rule attached to every finding. | Fixes a value on its own. |
-| **2 · Controlled AI** | Proposes the semantic mapping of columns; surfaces candidate traps beyond the catalog (`T92+`) for human review | Receives headers and types only. Every proposal is reviewed before it becomes a rule. | Sees, rewrites, scores or classifies a raw data row. |
+| **2 · Controlled AI** | Proposes the semantic mapping of columns; surfaces candidate traps beyond the catalog (`T92+`) for human review | Receives headers and types only. Every proposal is reviewed before it becomes a rule. | Sees, rewrites, rates or classifies a raw data row. |
 | **3 · Human governance** | Each finding requires a decision among 8 canonical actions, written to an append-only, hash-chained `dq_decision_log` | The qualified dataset is built **only** from recorded decisions. The source file is never modified. | Silent exclusion. Silent correction. |
 
 **Local-first privacy.** No raw row is ever sent to a large language model. The public sandbox runs 100 % in the browser; its Content-Security-Policy sets `connect-src 'none'`, so the browser itself blocks every outbound request — checkable in DevTools → Network.
 
 ## 2. The 91 deterministic rules (T01–T91)
 
-The catalog (`traps_catalog.yaml`, v1.0) is the single source of truth: **69 structural traps (T01–T69)** and **22 temporal traps (T70–T91)**. Each rule documents a symptom, a diagnostic question and a *mental rule* — the principle that resolves the trap.
+The catalog (`traps_catalog.yaml`, v1.0) is the single source of truth: **69 structural and sector-specific traps (T01–T69)** and **22 temporal traps (T70–T91)**. Each rule documents a symptom, a diagnostic question and a *mental rule* — the principle that resolves the trap.
 
-| Criticality | Penalty | Traps |
-|---|---:|---:|
-| Critical | 20 | 51 |
-| High | 12 | 10 |
-| Common | 8 | 25 |
-| Medium | 7 | 5 |
-| **Total** | | **91** |
+| Criticality | Traps |
+|---|---:|
+| Critical | 51 |
+| High | 10 |
+| Common | 25 |
+| Medium | 5 |
+| **Total** | **91** |
 
-**Health score** (explicit, reproducible):
+### How a run is qualified — deterministic and factual
 
-```
-score = max(0, 100 − Σ_rule penalty × (0.5 + 0.5 × affected_rows / total_rows))      rounded to 0.1
-```
+AnalytiQ Pro publishes **no aggregate number, no weighting and no formula** about the quality of a dataset. A run is described only by facts that anyone can recount from the log:
 
-The residual (qualified) score applies the same formula to the rows kept and to the findings left open (`FLAG`, `ESCALATE` or undecided).
+1. **Trap coverage.** For each codified trap, `T01–T69` (structural and sector-specific) and `T70–T91` (temporal): evaluated or *Not evaluable*, the columns used, the number of findings and of affected rows.
+2. **Breakdown of decisions by the 8 canonical actions.** How many findings ended as `KEEP`, `FLAG`, `CORRECT`, `NULLIFY`, `EXCLUDE`, `QUARANTINE`, `REJECT` or `ESCALATE`, and which stay open (`FLAG`, `ESCALATE` or undecided).
+3. **Cryptographic proof.** Every decision is an entry of the SHA-256 hash-chained `dq_decision_log` (section 3), verifiable offline with `verify_dq_log.py` (section 4).
+4. **Mandatory human validation (*Human Gate*).** No value changes without a recorded human decision; the qualified dataset cannot be exported while a finding is pending.
 
 **When a rule cannot run**, because the schema lacks a role it needs (for example T07 needs invoice key + line amount + declared total), it is reported as **Not evaluable** with its missing roles. It is never inferred or guessed.
 
@@ -148,7 +149,7 @@ python3 verify_dq_log.py dq_decision_log.json \
 ```
 
 ```text
-verify_dq_log.py 1.0.0 · dq_decision_log.json (JSON, 11 entries)
+verify_dq_log.py 1.1.0 · dq_decision_log.json (JSON, 11 entries)
   [ OK ] Schema  analytiq-pro/dq_decision_log@1.1
   [ OK ] Genesis  run RUN-20261202171136-E7138196 · source e7138196f59e15c1…ad897e11
   [ OK ] Hash chain  11 entries, SHA-256 recomputed
@@ -185,6 +186,7 @@ Result: TAMPERED OR CORRUPTED — 1 check(s) failed
 ```text
 python3 verify_dq_log.py LOG [--source FILE] [--qualified FILE] [--file NAME=PATH]
                              [--expect-head SHA256] [-q|--quiet] [--version]
+python3 verify_dq_log.py --self-test
 ```
 
 | Exit code | Meaning |
@@ -193,7 +195,7 @@ python3 verify_dq_log.py LOG [--source FILE] [--qualified FILE] [--file NAME=PAT
 | `1` | Integrity failure (tampered, re-chained, or a file fingerprint mismatch) |
 | `2` | Usage or format error (unreadable or not a `dq_decision_log` file) |
 
-`--quiet` prints a single verdict line, for closing checklists and CI pipelines. The `.csv` view is also accepted (best effort, with formula escaping undone); the `.json` log remains the canonical record.
+`--quiet` prints a single verdict line, for closing checklists and CI pipelines. `--self-test` runs the built-in tests in memory (golden hash vectors produced by `sandbox-engine.js`, plus edited, removed, reordered and re-chained logs) and exits `0` when they all pass. The `.csv` view is also accepted (best effort, with formula escaping undone); the `.json` log remains the canonical record.
 
 ### 4.4 Scope — what the verifier proves, and what it does not
 
@@ -207,7 +209,7 @@ python3 verify_dq_log.py LOG [--source FILE] [--qualified FILE] [--file NAME=PAT
 
 | File | Purpose |
 |---|---|
-| `index.html` | Executive showcase (EN/FR): Zero Black Box manifesto, independent-auditability section, ROI simulator, architecture, methodology, client-side technical datasheet. |
+| `index.html` | Executive showcase (EN/FR): Zero Black Box manifesto, independent-auditability section, ROI simulator, three-layer design, methodology, client-side technical datasheet. |
 | `sandbox.html` | Full-screen sandbox: source · diagnostic · governance control bar, and three tabs (Source preview · Human Gate & Decisions · Result & SHA-256 Audit). |
 | `sandbox-engine.js` | Deterministic engine v1.2.0 — CSV parser, 7 rules, decision model, hash chain, exporters. Zero network call. |
 | `verify_dq_log.py` | Independent offline verifier (this guide). |
@@ -227,10 +229,11 @@ Every rule is specified in **The Elite Analyst Series** (AnalytiQ Academy):
 
 - Vol. 1 — *The 69 Data Traps Field Manual* (T01–T69) · [DOI 10.5281/zenodo.19678105](https://doi.org/10.5281/zenodo.19678105)
 - Vol. 2 — *The Temporal Confidence Handbook* (T70–T91) · [DOI 10.5281/zenodo.19865630](https://doi.org/10.5281/zenodo.19865630)
-- Multi-model QA governance audit, Ref. AQ-QA-2026-11, score 96.0/100 — [public report](https://analytiqacademy.com/governance-audit)
 
 ---
 
-**Author** — Othmane Afif, Data & AI Solutions Architect · [othmane.afif@outlook.com](mailto:othmane.afif@outlook.com) · [LinkedIn](https://www.linkedin.com/in/othmane-afif-data/)
+**Author** — Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro
+
+15 years of professional experience · [othmane.afif@outlook.com](mailto:othmane.afif@outlook.com) · [LinkedIn](https://www.linkedin.com/in/othmane-afif-data/)
 
 © 2026 Othmane Afif — AnalytiQ Pro. The platform and website are All Rights Reserved. `verify_dq_log.py` is published as open source under the licence stated in `LICENSE`.
