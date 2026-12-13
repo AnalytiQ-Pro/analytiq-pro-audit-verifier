@@ -234,6 +234,6 @@ Every rule is specified in **The Elite Analyst Series** (AnalytiQ Academy):
 
 **Author** — Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro
 
-15 years of professional experience · [othmane.afif@outlook.com](mailto:othmane.afif@outlook.com) · [LinkedIn](https://www.linkedin.com/in/othmane-afif-data/)
+15 years of professional experience · [othmane.afif@analytiq-pro.com](mailto:othmane.afif@analytiq-pro.com) · [LinkedIn](https://www.linkedin.com/in/othmane-afif-data/)
 
 © 2026 Othmane Afif — AnalytiQ Pro. The platform and website are All Rights Reserved. `verify_dq_log.py` is published as open source under the licence stated in `LICENSE`.
