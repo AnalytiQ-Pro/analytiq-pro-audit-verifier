@@ -7,6 +7,7 @@ no write to disk. It recomputes, from the exported file alone, the SHA-256
 hash chain written by the AnalytiQ Pro engine (sandbox-engine.js v1.2.0,
 schema analytiq-pro/dq_decision_log@1.1) and reports the first broken entry.
 
+    python3 verify_dq_log.py DEMO-ORV-2025-11_journal.json --expect-head <hash on the Certificate>
     python3 verify_dq_log.py dq_decision_log.json
     python3 verify_dq_log.py dq_decision_log.json --source original.csv \
             --qualified qualified_dataset.csv --expect-head <anchored head hash>
@@ -55,8 +56,15 @@ import sys
 
 __author__ = "Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro"
 __experience__ = "15 years"
-__version__ = VERSION = "1.1.0"
+__version__ = VERSION = "1.2.0"
 SUPPORTED_SCHEMAS = ("analytiq-pro/dq_decision_log@1.1",)
+# Journal format of the AnalytiQ Pro SRS v2.0.1 (section 8), first used by the public demo on synthetic
+# datasets (https://analytiq-pro.com/demo). 15 hashed fields, in this order; entry_hash is not hashed.
+JOURNAL2_SCHEMAS = ("analytiq-pro/journal@2.0", "analytiq-pro/journal@2.0-demo")
+JOURNAL2_FIELDS = [
+    "seq", "ts_utc", "batch_id", "step", "trap", "row", "column", "action", "status",
+    "value_before", "value_after", "reason", "rule_version", "author", "prev_hash",
+]
 
 # Field order is part of the hash definition (sandbox-engine.js, LOG_FIELDS).
 # 24 canonical entry fields; 22 are hashed (all but entry_hash and superseded).
@@ -86,6 +94,13 @@ def js_str(v):
 
 def entry_hash(entry):
     pairs = [[k, js_str(entry.get(k))] for k in HASHED_FIELDS]
+    canon = json.dumps(pairs, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def entry_hash2(entry):
+    """journal@2.0: SHA-256(UTF-8(JSON.stringify([[field, String(value)], ...]))) over JOURNAL2_FIELDS."""
+    pairs = [[k, js_str(entry.get(k))] for k in JOURNAL2_FIELDS]
     canon = json.dumps(pairs, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
@@ -165,6 +180,9 @@ def verify(args, raw=None):
 
     if not args.quiet:
         print(f"verify_dq_log.py {VERSION} · {args.log} ({kind.upper()}, {len(entries)} entries)")
+
+    if kind == "json" and str(doc.get("schema", "")).startswith("analytiq-pro/journal@2"):
+        return verify_journal2(args, doc, entries, rep)
 
     run = (doc or {}).get("run", {})
     integ = (doc or {}).get("integrity", {})
@@ -311,6 +329,80 @@ def verify(args, raw=None):
     return 0 if not rep.failures else 1
 
 
+def verify_journal2(args, doc, entries, rep):
+    """Journal format of the SRS v2.0.1, section 8 (schema analytiq-pro/journal@2.0)."""
+    batch, integ = doc.get("batch") or {}, doc.get("integrity") or {}
+    schema = doc.get("schema")
+    if schema in JOURNAL2_SCHEMAS:
+        rep.ok("Schema", schema + ("  (demonstration: synthetic data, educational Certificate)" if schema.endswith("-demo") else ""))
+    else:
+        rep.warn("Schema", f"unknown schema {schema!r}; verifying with the journal@2.0 rules")
+    declared = integ.get("hashed_fields")
+    if declared is not None and declared != JOURNAL2_FIELDS:
+        rep.fail("Hashed field list", "differs from the published definition")
+    batch_id = batch.get("batch_id")
+    genesis = "GENESIS:" + js_str(batch_id) + ":" + js_str(batch.get("source_sha256"))
+    if integ.get("genesis") not in (None, genesis):
+        rep.fail("Genesis", "integrity.genesis does not match the batch metadata")
+    if not entries:
+        rep.warn("Entries", "journal is empty: nothing to chain")
+    elif entries[0].get("prev_hash") == genesis:
+        rep.ok("Genesis", f"batch {batch_id} · original file {short(batch.get('source_sha256'))}")
+    else:
+        rep.fail("Genesis", "line #1 prev_hash does not match GENESIS:<batch_id>:<source_sha256>")
+    prev, first_bad = genesis, None
+    for i, e in enumerate(entries, start=1):
+        problems = []
+        if e.get("prev_hash") != prev:
+            problems.append("prev_hash does not link to the previous line")
+        if entry_hash2(e) != e.get("entry_hash"):
+            problems.append("entry_hash does not match its content")
+        if js_str(e.get("seq")) != str(i):
+            problems.append(f"seq {e.get('seq')!r} out of sequence")
+        if e.get("batch_id") != batch_id:
+            problems.append("batch_id differs from the batch")
+        if problems and first_bad is None:
+            first_bad = (i, problems)
+        prev = e.get("entry_hash")
+    if first_bad:
+        rep.fail("Hash chain", f"broken at line #{first_bad[0]} (first faulty line): " + "; ".join(first_bad[1]))
+    elif entries:
+        rep.ok("Hash chain", f"{len(entries)} lines, SHA-256 recomputed")
+    head = entries[-1].get("entry_hash") if entries else None
+    if integ.get("head_hash") not in (None, head):
+        rep.fail("Head hash", "integrity.head_hash differs from the last line")
+    elif head:
+        rep.ok("Head hash", head)
+    if args.expect_head:
+        if head == args.expect_head.strip().lower():
+            rep.ok("Certificate head", "matches the last journal hash written on the Certificate")
+        else:
+            rep.fail("Certificate head", "differs from the hash on the Certificate: the journal was replaced or re-chained")
+    elif entries and not args.quiet:
+        rep.warn("Anchoring", "no --expect-head given: copy the last journal hash from the Certificate")
+    checks = []
+    if args.source:
+        checks.append(("original file", args.source, batch.get("source_sha256")))
+    if args.qualified:
+        checks.append(("clean file", args.qualified, batch.get("clean_sha256")))
+    for name, path, expected in checks:
+        try:
+            got = sha256_file(path)
+        except OSError as exc:
+            rep.fail(f"File {name}", f"cannot read {path}: {exc}")
+            continue
+        if got == expected:
+            rep.ok(f"File {name}", f"sha256 {short(got)} matches")
+        else:
+            rep.fail(f"File {name}", f"sha256 {short(got)} differs from recorded {short(expected)}")
+    verdict = "VERIFIED" if not rep.failures else "TAMPERED OR CORRUPTED"
+    if args.quiet:
+        print(verdict if not rep.failures else f"{verdict}: {rep.failures[0]}")
+    else:
+        print(f"\nResult: {verdict}" + (f" — {len(rep.failures)} check(s) failed" if rep.failures else ""))
+    return 0 if not rep.failures else 1
+
+
 # ---------------------------------------------------------------------------
 # Built-in tests (--self-test). In memory only: nothing is written to disk.
 # ---------------------------------------------------------------------------
@@ -334,6 +426,14 @@ _GOLDEN = [
     (dict(_GOLDEN_BASE), "18b594b86d4ba0be4107e61a45b4339f4ec8d3790f4e09cf8da6af3babd2569d"),
     (dict(_GOLDEN_BASE, row_num=7, proposed_value=None, initial_value="Société Générale — 1 234,50 €"),
      "30afb026087cfa8d5d1040821e2507c1b674c3a4d29f5bacecd5028d4a39fa6e"),
+]
+
+# Golden vectors of journal@2.0 produced by the demo page (JavaScript, analytiq-pro.com/demo).
+_GOLDEN2 = [
+    ({'seq': 1, 'ts_utc': '2025-12-04T10:00:00Z', 'batch_id': 'DEMO-LYS-2025-S2', 'step': 'deposit', 'trap': '', 'row': '', 'column': '', 'action': 'RECEIVE', 'status': '', 'value_before': '', 'value_after': '144c8cb074653c81af403acf2ad86fcba5a715c49312ebb62f0734880539301d', 'reason': "Fichier d'origine reçu, jamais modifié : paiements_fournisseurs_S2-2025.csv", 'rule_version': '', 'author': 'system', 'prev_hash': 'GENESIS:DEMO-LYS-2025-S2:144c8cb074653c81af403acf2ad86fcba5a715c49312ebb62f0734880539301d'},
+     'd87489884ad10afb59202c8ca50cdde50d2c03be104b257f380d2f0892c26c50'),
+    ({'seq': 6, 'ts_utc': '2025-12-04T10:00:00Z', 'batch_id': 'DEMO-LYS-2025-S2', 'step': 'wall', 'trap': 'T01', 'row': 4, 'column': 'Montant', 'action': 'FLAG', 'status': 'unprovable', 'value_before': '-6568,48', 'value_after': '-6568,48', 'reason': "Montant négatif : la colonne « type de pièce » manque, rien ne permet de dire s'il s'agit d'un avoir ou d'une erreur", 'rule_version': 'catalog T01-T91 v1.0 · demo rules 2026-12', 'author': 'wall', 'prev_hash': 'a42120c88da66b5fab436497055c2f8d9b54e08ebec3ad7be8d3208e791c53df'},
+     '8282f06860e597aefcab8d34493576f74d1d4923ac2705c186e3d29b18490702'),
 ]
 
 
@@ -380,6 +480,23 @@ def _sample_log():
     }
 
 
+def _sample_journal2():
+    src = hashlib.sha256(b"original file").hexdigest()
+    genesis = "GENESIS:DEMO-SELFTEST:" + src
+    rows = [dict(step="deposit", action="RECEIVE", value_after=src, author="system"),
+            dict(step="wall", trap="T04", row=7, column="Devise", action="CORRECT", status="proven",
+                 value_before="eur", value_after="EUR", reason="unambiguous", author="wall"),
+            dict(step="human_gate", action="BATCH_SIGNED", status="complete", author="Jane Auditor")]
+    entries, prev = [], genesis
+    for i, r in enumerate(rows, start=1):
+        e = {f: "" for f in JOURNAL2_FIELDS}
+        e.update(r, seq=i, ts_utc="2026-12-15T00:00:0%dZ" % i, batch_id="DEMO-SELFTEST", prev_hash=prev)
+        e["entry_hash"] = prev = entry_hash2(e)
+        entries.append(e)
+    return {"schema": JOURNAL2_SCHEMAS[0], "batch": {"batch_id": "DEMO-SELFTEST", "source_sha256": src},
+            "integrity": {"genesis": genesis, "hashed_fields": list(JOURNAL2_FIELDS), "head_hash": prev}, "entries": entries}
+
+
 def _csv_view(doc):
     buf = io.StringIO(newline="")
     w = csv.writer(buf, lineterminator="\r\n")
@@ -413,6 +530,20 @@ def self_test():
           (len(LOG_FIELDS), len(HASHED_FIELDS), len(CANONICAL_ACTIONS)), (24, 22, 8))
     for n, (entry, want) in enumerate(_GOLDEN, start=1):
         check(f"Golden vector #{n} matches sandbox-engine.js", entry_hash(entry), want)
+
+    for n, (entry, want) in enumerate(_GOLDEN2, start=1):
+        check(f"journal@2.0 golden vector #{n} matches the demo page", entry_hash2(entry), want)
+    j2 = _sample_journal2()
+    check("journal@2.0 clean (exit 0)", _run(j2, j2["integrity"]["head_hash"]), 0)
+    j2b = copy.deepcopy(j2); j2b["entries"][1]["value_after"] = "EUR "
+    check("journal@2.0 one character changed (exit 1)", _run(j2b), 1)
+    j2c = copy.deepcopy(j2); j2c["entries"][1]["value_after"] = "USD"
+    prev = j2c["integrity"]["genesis"]
+    for e in j2c["entries"]:
+        e["prev_hash"] = prev
+        e["entry_hash"] = prev = entry_hash2(e)
+    j2c["integrity"]["head_hash"] = prev
+    check("journal@2.0 re-chained, caught by the Certificate head (exit 1)", _run(j2c, j2["integrity"]["head_hash"]), 1)
 
     base = _sample_log()
     head = base["integrity"]["head_hash"]
@@ -463,7 +594,7 @@ def self_test():
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="verify_dq_log.py",
-        description="Offline verifier for AnalytiQ Pro dq_decision_log exports (SHA-256 hash chain).",
+        description="Offline verifier for AnalytiQ Pro journals (journal@2.0, SRS v2.0.1) and dq_decision_log@1.1 exports (SHA-256 hash chain).",
         epilog="Exit codes: 0 verified, 1 integrity failure, 2 usage or format error.",
     )
     if argv is None:

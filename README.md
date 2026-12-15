@@ -3,7 +3,7 @@
 **Deterministic Data Qualification & Cleaning Engine for Finance & Data Teams.**
 Every anomaly detected by a codified rule. Every correction decided by a human. Every decision written to a SHA-256 hash-chained log that anyone can verify offline.
 
-[Website](https://analytiq-pro.com) · [Interactive sandbox](https://analytiq-pro.com/sandbox.html) · [AnalytiQ Academy](https://analytiqacademy.com)
+[Website](https://analytiq-pro.com) · [Demo on synthetic datasets](https://analytiq-pro.com/demo) · [AnalytiQ Academy](https://analytiqacademy.com)
 
 > **🇫🇷 Présentation**
 >
@@ -16,6 +16,16 @@ Every anomaly detected by a codified rule. Every correction decided by a human. 
 > ```
 >
 > Le code de sortie vaut `0` (vérifié), `1` (altéré) ou `2` (fichier illisible). La garantie est une falsification **détectable**, et non impossible : transmettez l’empreinte de tête au CAC par un canal séparé (e-mail signé, horodatage RFC 3161, stockage WORM).
+
+> **New in 1.2.0 — journal format of the SRS v2.0.1 (`analytiq-pro/journal@2.0`)**
+>
+> The verifier also checks the journal format described in section 8 of the AnalytiQ Pro specification, used today by the [demo on synthetic datasets](https://analytiq-pro.com/demo) (`analytiq-pro/journal@2.0-demo`). Each line holds 15 hashed fields, in this order: `seq, ts_utc, batch_id, step, trap, row, column, action, status, value_before, value_after, reason, rule_version, author, prev_hash`. `entry_hash = SHA-256(UTF-8(JSON.stringify([[field, String(value)], ...])))`; line 1 points to `GENESIS:<batch_id>:<original file SHA-256>`. Copy the last journal hash from the Certificate:
+>
+> ```bash
+> python3 verify_dq_log.py DEMO-ORV-2025-11_journal.json --expect-head <last journal hash on the Certificate> --source original.csv --qualified clean.csv
+> ```
+>
+> 🇫🇷 Le vérificateur contrôle aussi le format de journal de la section 8 du SRS v2.0.1, utilisé par la démonstration sur jeux synthétiques. Copiez la dernière empreinte du journal inscrite sur le Certificat dans `--expect-head`. Le vérificateur indique la première ligne fautive.
 
 ---
 
