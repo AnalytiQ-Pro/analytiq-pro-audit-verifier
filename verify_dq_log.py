@@ -4,7 +4,7 @@ verify_dq_log.py — independent, offline verifier for AnalytiQ Pro decision log
 
 Pure Python 3.8+ standard library. No network access, no third-party package,
 no write to disk. It recomputes, from the exported file alone, the SHA-256
-hash chain written by the AnalytiQ Pro engine (sandbox-engine.js v1.2.0,
+hash chain of a journal (schema analytiq-pro/journal@2.0, or the legacy
 schema analytiq-pro/dq_decision_log@1.1) and reports the first broken entry.
 
     python3 verify_dq_log.py DEMO-ORV-2025-11_journal.json --expect-head <hash on the Certificate>
@@ -13,7 +13,7 @@ schema analytiq-pro/dq_decision_log@1.1) and reports the first broken entry.
             --qualified qualified_dataset.csv --expect-head <anchored head hash>
     python3 verify_dq_log.py dq_decision_log.csv          # CSV view, best effort
 
-What is checked
+What is checked (field names below: legacy schema)
   1. Genesis   — GENESIS:<run_id>:<source_sha256>[:<file_sha256>] is rebuilt
                  from the run metadata and must equal entry #1 prev_hash.
   2. Chain     — every entry's prev_hash equals the previous entry_hash.
@@ -35,16 +35,14 @@ This script verifies the integrity of the decision record only. It reads the
 24 entry fields, the run identifiers (run_id, source_sha256,
 source_file_sha256) and the integrity block. Any other run metadata in the
 JSON export is not hashed and is ignored. It never re-runs the T01-T91 rules
-and never judges whether a decision was the right business call. Offline
-validation of a signed data_contract.v1 (Verifier level V-1, FR-DC-26) is a
-separate function and is not performed here.
+and never judges whether a decision was the right business call.
 
     python3 verify_dq_log.py --self-test     # built-in tests, no file needed
 
 Exit codes: 0 verified · 1 integrity failure · 2 usage or format error.
 
 Author: Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro
-        (15 years of professional experience) · https://analytiq-pro.com
+        https://analytiq-pro.com
 """
 import argparse
 import contextlib
@@ -55,10 +53,9 @@ import json
 import sys
 
 __author__ = "Othmane Afif — Founder of AnalytiQ Academy & Founder of AnalytiQ Pro"
-__experience__ = "15 years"
 __version__ = VERSION = "1.2.0"
 SUPPORTED_SCHEMAS = ("analytiq-pro/dq_decision_log@1.1",)
-# Journal format of the AnalytiQ Pro SRS v2.0.1 (section 8), first used by the public demo on synthetic
+# Journal format of the AnalytiQ Pro specification (section 8), first used by the public demo on synthetic
 # datasets (https://analytiq-pro.com/demo). 15 hashed fields, in this order; entry_hash is not hashed.
 JOURNAL2_SCHEMAS = ("analytiq-pro/journal@2.0", "analytiq-pro/journal@2.0-demo")
 JOURNAL2_FIELDS = [
@@ -66,7 +63,7 @@ JOURNAL2_FIELDS = [
     "value_before", "value_after", "reason", "rule_version", "author", "prev_hash",
 ]
 
-# Field order is part of the hash definition (sandbox-engine.js, LOG_FIELDS).
+# Field order is part of the hash definition (legacy format).
 # 24 canonical entry fields; 22 are hashed (all but entry_hash and superseded).
 LOG_FIELDS = [
     "log_seq", "run_id", "event_ts_utc", "source", "rule_id", "rule_label", "criticality", "finding_id",
@@ -76,7 +73,7 @@ LOG_FIELDS = [
 ]
 HASHED_FIELDS = [f for f in LOG_FIELDS if f not in ("entry_hash", "superseded")]
 assert len(LOG_FIELDS) == 24 and len(set(LOG_FIELDS)) == 24 and len(HASHED_FIELDS) == 22
-# The 8 canonical actions of the Human Gate (SRS v1.2).
+# The 8 action codes.
 CANONICAL_ACTIONS = {"KEEP", "FLAG", "CORRECT", "NULLIFY", "EXCLUDE", "QUARANTINE", "REJECT", "ESCALATE"}
 FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
 
@@ -330,7 +327,7 @@ def verify(args, raw=None):
 
 
 def verify_journal2(args, doc, entries, rep):
-    """Journal format of the SRS v2.0.1, section 8 (schema analytiq-pro/journal@2.0)."""
+    """Journal format of the specification, section 8 (schema analytiq-pro/journal@2.0)."""
     batch, integ = doc.get("batch") or {}, doc.get("integrity") or {}
     schema = doc.get("schema")
     if schema in JOURNAL2_SCHEMAS:
@@ -407,8 +404,8 @@ def verify_journal2(args, doc, entries, rep):
 # Built-in tests (--self-test). In memory only: nothing is written to disk.
 # ---------------------------------------------------------------------------
 
-# Golden vectors produced by sandbox-engine.js v1.2.0 (JavaScript). Matching
-# them proves this Python implementation hashes exactly like the engine.
+# Reference vectors produced by the earlier JavaScript prototype. Matching
+# them proves this Python implementation hashes legacy logs the same way.
 _GOLDEN_PREV = ("GENESIS:RUN-20261210053000-E7138196:"
                 "e7138196f59e15c1cc5e1f77e8aad5ebf215d0065ebb00b4775ca1bbad897e11:"
                 "193423f1140178a27882a6ebb2af62a175e76af1580a79eb8ad48810bcc97044")
@@ -529,7 +526,7 @@ def self_test():
     check("24 canonical fields, 22 hashed, 8 canonical actions",
           (len(LOG_FIELDS), len(HASHED_FIELDS), len(CANONICAL_ACTIONS)), (24, 22, 8))
     for n, (entry, want) in enumerate(_GOLDEN, start=1):
-        check(f"Golden vector #{n} matches sandbox-engine.js", entry_hash(entry), want)
+        check(f"Golden vector #{n} matches the reference vector", entry_hash(entry), want)
 
     for n, (entry, want) in enumerate(_GOLDEN2, start=1):
         check(f"journal@2.0 golden vector #{n} matches the demo page", entry_hash2(entry), want)
@@ -594,7 +591,7 @@ def self_test():
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="verify_dq_log.py",
-        description="Offline verifier for AnalytiQ Pro journals (journal@2.0, SRS v2.0.1) and dq_decision_log@1.1 exports (SHA-256 hash chain).",
+        description="Offline verifier for AnalytiQ Pro journals (journal@2.0) and dq_decision_log@1.1 exports (SHA-256 hash chain).",
         epilog="Exit codes: 0 verified, 1 integrity failure, 2 usage or format error.",
     )
     if argv is None:
